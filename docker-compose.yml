@@ -21,6 +21,9 @@ services:
     pid: service:sample
     environment:
       SAMPLE_BASE_URL: http://sample:8001
+      # 同时读 /proc 的采样轮数上限：长间隔巡检首轮读完即让出名额，
+      # 等待第二轮期间临时发起的零间隔巡检可以立刻获得名额执行。
+      MAX_CONCURRENT_ROUNDS: "1"
     ports:
       - "8000:8000"
     depends_on:

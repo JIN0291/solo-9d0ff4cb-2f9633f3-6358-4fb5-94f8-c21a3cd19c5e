@@ -22,6 +22,26 @@ IPv4 TCP 状态与套接字归属，输出仍被持有的 CLOSE_WAIT 连接及�
    其余 PID 照常采样、照常出报告。
 4. 巡检在线程池中执行，不阻塞事件循环，**巡检期间服务照常接入**（见并发测试）。
 
+## 并发上限与客户端断开
+
+批量调用时，长间隔巡检会占着工作线程，临时发起的巡检只能排队。为此引入
+**按"采样轮"计数的进程内并发上限**（环境变量 `MAX_CONCURRENT_ROUNDS`，正整数，
+默认 4；compose 中设为 1）：
+
+- 限制的是**同时读 /proc 的采样轮数**，不是请求数。每个请求最多两轮，只有真正
+  在读 /proc 的那一轮占用一个名额。
+- **首轮读完即释放名额，间隔从这时才开始计时**；间隔等待发生在事件循环里，
+  既不占采样名额也不占工作线程。因此长间隔巡检等第二轮时，临时发起的零间隔
+  巡检可以立刻拿到名额、完整跑完（见 `tests/test_inspect_concurrency.py`）。
+- **客户端断开即撤销尚未开读的轮次**：等名额或等间隔期间，服务端通过
+  `Request.is_disconnected` 探测到断开后立即取消该请求，第二轮不再开读；
+  已经在排队的请求离开信号量队列，不会占用名额。
+- **正在读 /proc 的轮次不可中途撤销**：读取在线程中跑完，结束后名额才释放，
+  不会在半轮读取中途放开上限。
+
+> 名额的申请在事件循环侧（`asyncio.Semaphore`，排队可被取消），归还在线程工作
+> 函数里（`call_soon_threadsafe`），两侧刻意分离以保证"读完才放名额"。
+
 ## 目录结构
 
 ```
@@ -32,8 +52,8 @@ sample/              本地样例：可复现 CLOSE_WAIT 的场景服务
   sample_app.py      场景控制（拉起/释放 holder 进程）
   holder.py          持有连接的样例进程（fork 共享 / 等待信号退出）
   closer.py          接受连接后立即关闭，使对端进入 CLOSE_WAIT
-tests/               24 项测试：假 procfs 单测、API 测试、真实 /proc、真实服务 e2e
-docker-compose.yml   两容器编排（api 共享 sample 的 PID 命名空间）
+tests/               测试：假 procfs 单测、并发上限/断开、API、真实 /proc、真实服务 e2e
+docker-compose.yml   两容器编排（api 共享 sample 的 PID 命名空间，并发上限设为 1）
 ```
 
 ## 用 Docker Compose 启动
@@ -47,6 +67,10 @@ docker compose up --build
 
 > 关键配置：compose 中 `api` 服务使用 `pid: service:sample` 与 sample 共享 PID
 > 命名空间，否则跨容器看不到 holder 进程的 `/proc/<pid>`。
+>
+> compose 同时把 `MAX_CONCURRENT_ROUNDS` 设为 `1`：在 `/docs` 发起一个长间隔
+> 巡检（如 `interval_seconds: 10`），趁它等待第二轮时，从另一个标签页发起一次
+> 零间隔巡检（`interval_seconds: 0`），后者会立刻获得名额完成，而不必等待前者。
 
 ## 在 /docs 试跑两个场景
 
@@ -118,6 +142,7 @@ SAMPLE_STATE_DIR=/tmp/sample-state \
   python -m uvicorn sample_app:app --app-dir sample --port 8001
 # 终端 2：巡检 API（同机即同 PID 命名空间，无需 pid 共享）
 SAMPLE_BASE_URL=http://127.0.0.1:8001 \
+MAX_CONCURRENT_ROUNDS=1 \
   python -m uvicorn app.main:app --port 8000
 ```
 
@@ -125,8 +150,9 @@ SAMPLE_BASE_URL=http://127.0.0.1:8001 \
 
 ```bash
 pip install -r requirements.txt pytest
-pytest                      # 全部 24 项（含真实进程 e2e，约 10s）
+pytest                      # 全部非 live 测试（含并发上限与断开用例）
 pytest -m "not live"        # 跳过需要拉起 uvicorn 的 e2e
+pytest -m live              # 仅跑真实 sample + api 双服务端到端
 ```
 
 ## 边界与限制

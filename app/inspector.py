@@ -261,14 +261,28 @@ class ProcInspector:
     def inspect(
         self, pids: List[int], interval_seconds: float
     ) -> InspectionResult:
-        """执行两轮采样并汇总结果。"""
+        """执行两轮采样并汇总结果（同步便捷入口，主要供测试复用）。
+
+        API 层为了在两轮之间让出采样名额与工作线程，会分别调用
+        ``snapshot_round`` 并配合 :meth:`assemble` 组装报告，本方法保留
+        原有一体化行为。
+        """
         # 去重且保持调用方给定的顺序，便于报告稳定
         unique_pids = list(dict.fromkeys(pids))
         round1 = self.snapshot_round(unique_pids)
         if interval_seconds > 0:
             time.sleep(interval_seconds)
         round2 = self.snapshot_round(unique_pids)
+        return self.assemble(unique_pids, interval_seconds, round1, round2)
 
+    def assemble(
+        self,
+        unique_pids: List[int],
+        interval_seconds: float,
+        round1: Dict[int, PidSnapshot],
+        round2: Dict[int, PidSnapshot],
+    ) -> InspectionResult:
+        """根据两轮采样快照汇总巡检报告（纯计算，不做任何 /proc IO）。"""
         rounds_summary = [
             self._round_summary(1, round1),
             self._round_summary(2, round2),
